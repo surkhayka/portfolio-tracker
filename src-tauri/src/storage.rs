@@ -13,7 +13,48 @@ pub fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 type Records = BTreeMap<String, Record>;
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(r#"CREATE TABLE notes(owner TEXT,symbol TEXT,body TEXT NOT NULL,PRIMARY KEY(owner,symbol));
+    CREATE TABLE closes(day TEXT,symbol TEXT,price TEXT NOT NULL,PRIMARY KEY(day,symbol));
+    INSERT INTO meta VALUES ('scope','Personal'),('preferences','{}'),('backed',''),('owners','["Personal"]');
+    CREATE INDEX changes_by_id ON changes(id,revision);
+    PRAGMA user_version=2;"#).map_err(err)
+}
+pub fn owners(db: &Connection) -> Result<Vec<String>> {
+    serde_json::from_str(&setting(db, "owners")?).map_err(err)
+}
+pub fn selected(db: &Connection) -> Result<Records> {
+    let scope = setting(db, "scope")?;
+    let mut rows = load(db)?;
+    if !scope.is_empty() {
+        rows.retain(|_, r| r.owner == scope)
+    }
+    Ok(rows)
+}
+pub fn scope(db: &mut Connection, name: String, create: bool) -> Result<()> {
+    let tx = db.transaction().map_err(err)?;
+    let mut list = owners(&tx)?;
+    let name = name.trim();
+    if create {
+        if name.is_empty()
+            || name.chars().count() > 32
+            || name.contains('·')
+            || name.chars().any(char::is_control)
+            || name.eq_ignore_ascii_case("Combined")
+            || list.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Err("Use a unique portfolio name of 1–32 characters.".into());
+        }
+        list.push(name.into());
+        save_setting(&tx, "owners", &serde_json::to_string(&list).map_err(err)?)?;
+    } else if !name.is_empty() && !list.iter().any(|n| n == name) {
+        return Err("Unknown portfolio".into());
+    }
+    save_setting(&tx, "scope", name)?;
+    save_setting(&tx, "revision", &(revision(&tx)? + 1).to_string())?;
+    tx.commit().map_err(err)
+}
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path).map_err(err)?;
@@ -43,7 +84,8 @@ pub fn open(path: &Path) -> Result<Connection> {
             )?;
         }
         let tx = db.transaction().map_err(err)?;
-        tx.execute_batch("
+        if version == 0 {
+            tx.execute_batch("
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO meta VALUES ('revision','0'),('timezone','system');
             CREATE TABLE ledger (id TEXT PRIMARY KEY, record TEXT NOT NULL);
@@ -54,6 +96,8 @@ pub fn open(path: &Path) -> Result<Connection> {
             PRAGMA application_id=1347572815;
             PRAGMA user_version=1;
         ").map_err(err)?;
+        }
+        migrate(&tx)?;
         tx.commit().map_err(err)?;
     }
     Ok(db)
@@ -143,15 +187,36 @@ pub enum Action {
         id: String,
         excluded: bool,
     },
+    Assign {
+        ids: Vec<String>,
+        owner: String,
+    },
     Import {
+        #[serde(default, deserialize_with = "row_map")]
+        assignments: BTreeMap<u64, String>,
         filename: String,
         contents: String,
+        #[serde(deserialize_with = "row_map")]
         choices: BTreeMap<u64, Choice>,
         replace_opening: BTreeSet<String>,
     },
     Undo {
         batch: i64,
     },
+}
+
+// Internally tagged actions buffer map keys as strings, even for numeric row IDs.
+fn row_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> std::result::Result<BTreeMap<u64, T>, D::Error> {
+    BTreeMap::<String, T>::deserialize(de)?
+        .into_iter()
+        .map(|(k, v)| {
+            k.parse()
+                .map(|id| (id, v))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +229,8 @@ pub enum Choice {
 
 #[derive(Serialize)]
 pub struct ImportRow {
+    owner: String,
+    assignable: bool,
     #[serde(flatten)]
     row: CsvRow,
     status: &'static str,
@@ -216,7 +283,14 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
         .map(|r| r.sequence)
         .max()
         .unwrap_or_default();
-    let mut put = |events: &mut Records, event: Event| {
+    let scope = setting(db, "scope")?;
+    let owners = owners(db)?;
+    let default_owner = if scope.is_empty() {
+        ledger::personal()
+    } else {
+        scope
+    };
+    let mut put = |events: &mut Records, event: Event, owner: String| {
         let (sequence, reconciled_quantity) = match events.get(&event.transaction_id) {
             Some(prior) => (
                 prior.sequence,
@@ -234,6 +308,7 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
         events.insert(
             event.transaction_id.clone(),
             Record {
+                owner,
                 event,
                 sequence,
                 excluded: false,
@@ -267,15 +342,33 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
             if prior.is_some_and(|row| row.excluded) {
                 return Err("Include the transaction before editing.".into());
             }
-            put(&mut after, event);
+            put(
+                &mut after,
+                event,
+                prior.map(|r| r.owner.clone()).unwrap_or(default_owner),
+            );
         }
         Action::Exclude { id, excluded } => {
             let entry = after.get_mut(id).ok_or("Transaction was not found.")?;
             entry.excluded = *excluded;
             entry.revision = revision + 1;
         }
+        Action::Assign { ids, owner } => {
+            if !owners.contains(owner) {
+                return Err("Unknown portfolio".into());
+            }
+            for id in ids {
+                let row = after.get_mut(id).ok_or("Transaction no longer exists")?;
+                if row.owner != *owner {
+                    row.owner = owner.clone();
+                    row.revision = revision + 1;
+                    row.reconciled_quantity = None;
+                }
+            }
+        }
         Action::Import {
             contents,
+            assignments,
             choices,
             replace_opening,
             ..
@@ -283,7 +376,7 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
             if contents.len() > 8 * 1024 * 1024 {
                 return Err("CSV exceeds 8 MB.".into());
             }
-            let mut rows = ledger::parse_csv(contents)?;
+            let mut rows = parsed(contents)?;
             // Preserve order within identical timestamps, independent of chronological sorting.
             rows.sort_by(|a, b| {
                 a.event
@@ -291,21 +384,43 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
                     .map(|e| &e.timestamp)
                     .cmp(&b.event.as_ref().map(|e| &e.timestamp))
             });
+            let mut openings = BTreeMap::new();
+            let mut trades = BTreeMap::<_, BTreeSet<String>>::new();
+            for (id, row) in before.iter().filter(|(_, r)| !r.excluded) {
+                if row.event.kind == Kind::OpeningBalance {
+                    openings.insert((row.owner.clone(), row.event.symbol.clone()), id.clone());
+                }
+                trades
+                    .entry((row.owner.clone(), row.event.fingerprint()))
+                    .or_default()
+                    .insert(id.clone());
+            }
             let mut batch_ids = BTreeSet::new();
             for row in rows {
                 let choice = choices.get(&row.row);
                 let mut message = None;
+                let owner = row
+                    .event
+                    .as_ref()
+                    .and_then(|e| after.get(&e.transaction_id))
+                    .map(|r| &r.owner)
+                    .or_else(|| assignments.get(&row.row))
+                    .unwrap_or(&default_owner)
+                    .clone();
+                if !owners.contains(&owner) {
+                    return Err("Unknown portfolio".into());
+                }
                 let status = if choice == Some(&Choice::Skip) {
                     "skipped"
                 } else if let Some(event) = &row.event {
                     let id = &event.transaction_id;
                     let prior = after.get(id);
-                    let opening = after.values().find(|r| {
-                        !r.excluded
-                            && r.event.kind == Kind::OpeningBalance
-                            && r.event.symbol == event.symbol
-                            && r.event.transaction_id != *id
-                    });
+                    let key = (owner.clone(), event.symbol.clone());
+                    let opening = openings
+                        .get(&key)
+                        .filter(|other| *other != id)
+                        .and_then(|other| after.get(other));
+                    let fingerprint = (owner.clone(), event.fingerprint());
                     if prior.is_some_and(|r| r.excluded) {
                         "excluded"
                     } else if prior.is_some_and(|r| r.event.equivalent(event)) {
@@ -321,10 +436,15 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
                             event.timestamp <= r.event.timestamp
                                 || event.kind == Kind::OpeningBalance
                         });
-                        let overlapping_symbol = overlapping.map(|r| r.event.symbol.clone());
+                        let label = if owners.len() > 1 {
+                            format!("{} · {}", event.symbol, owner)
+                        } else {
+                            event.symbol.clone()
+                        };
+                        let overlapping_symbol = overlapping.map(|_| label.clone());
                         let replace_id = overlapping
                             .filter(|r| {
-                                replace_opening.contains(&r.event.symbol)
+                                replace_opening.contains(&label)
                                     && event.kind == Kind::Buy
                                     && before.contains_key(&r.event.transaction_id)
                             })
@@ -338,21 +458,35 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
                             "conflict"
                         } else if prior.is_none()
                             && choice != Some(&Choice::Include)
-                            && after
-                                .values()
-                                .any(|r| !r.excluded && r.event.economic_match(event))
+                            && trades.get(&fingerprint).is_some_and(|set| !set.is_empty())
                         {
                             message = Some("A different ID has the same trade details. Confirm this is a separate transaction.".into());
                             "possible_duplicate"
                         } else {
                             let replacing = prior.is_some();
+                            if let Some(old) = prior {
+                                if let Some(set) =
+                                    trades.get_mut(&(owner.clone(), old.event.fingerprint()))
+                                {
+                                    set.remove(id);
+                                }
+                                if old.event.kind == Kind::OpeningBalance {
+                                    openings.remove(&(owner.clone(), old.event.symbol.clone()));
+                                }
+                            }
                             if let Some(opening_id) = replace_id {
+                                openings.remove(&key);
                                 let record = after.get_mut(&opening_id).unwrap();
+                                trades.remove(&(owner.clone(), record.event.fingerprint()));
                                 record.excluded = true;
                                 record.revision = revision + 1;
                                 counts.1 += 1;
                             }
-                            put(&mut after, event.clone());
+                            if event.kind == Kind::OpeningBalance {
+                                openings.insert(key, id.clone());
+                            }
+                            trades.entry(fingerprint).or_default().insert(id.clone());
+                            put(&mut after, event.clone(), owner.clone());
                             if replacing {
                                 counts.1 += 1;
                                 "replace"
@@ -377,6 +511,11 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
                     counts.2 += 1;
                 }
                 preview.rows.push(ImportRow {
+                    assignable: row
+                        .event
+                        .as_ref()
+                        .is_some_and(|e| !before.contains_key(&e.transaction_id)),
+                    owner,
                     row,
                     status,
                     message,
@@ -430,8 +569,8 @@ fn preview_plan(db: &Connection, action: &Action, confirmed: &BTreeSet<String>) 
             }
         }
     }
-    let old = ledger::replay(before.values())?;
-    match ledger::replay(after.values()) {
+    let old = ledger::grouped(before.values(), false)?;
+    match ledger::grouped(after.values(), false) {
         Ok(mut new) => {
             preview.warnings = new
                 .warnings
@@ -536,6 +675,7 @@ pub fn commit(
                 .map_err(err)?;
             (None, "undo")
         }
+        Action::Assign { .. } => (None, "assign"),
         Action::Save { .. } => (None, "save"),
         Action::Exclude { .. } => (None, "exclusion"),
     };
@@ -613,6 +753,9 @@ pub fn restore(db: &mut Connection, path: &Path, safety_path: &Path) -> Result<(
     let app_id: i64 = staged
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .map_err(err)?;
+    if app_id == 1347572815 && version(&staged)? == 1 {
+        migrate(&staged)?;
+    }
     if app_id != 1347572815 || version(&staged)? != VERSION {
         return Err("Select a compatible Portfolio SQLite backup.".into());
     }
@@ -630,7 +773,18 @@ pub fn restore(db: &mut Connection, path: &Path, safety_path: &Path) -> Result<(
     if invalid_link {
         return Err("This backup contains invalid record links.".into());
     }
-    let replay = ledger::replay(load(&staged)?.values())?;
+    let rows = load(&staged)?;
+    let list = owners(&staged)?;
+    let scope = setting(&staged, "scope")?;
+    if list.is_empty()
+        || (!scope.is_empty() && !list.contains(&scope))
+        || rows.values().any(|r| !list.contains(&r.owner))
+    {
+        return Err("Invalid portfolios in backup.".into());
+    }
+    let _: BTreeMap<String, String> =
+        serde_json::from_str(&setting(&staged, "preferences")?).map_err(err)?;
+    let replay = ledger::grouped(rows.values(), false)?;
     if replay.adjustments.iter().any(|a| !a.confirmed) {
         return Err("Backup has unresolved quantity adjustments.".into());
     }
@@ -651,7 +805,10 @@ pub fn export(db: &Connection, path: &Path) -> Result<()> {
         .has_headers(false)
         .from_writer(vec![]);
     writer.write_record(HEADER.split(',')).map_err(err)?;
-    let mut records: Vec<_> = load(db)?.into_values().filter(|r| !r.excluded).collect();
+    let mut records: Vec<_> = selected(db)?
+        .into_values()
+        .filter(|r| !r.excluded)
+        .collect();
     records.sort_by(|a, b| (&a.event.timestamp, a.sequence).cmp(&(&b.event.timestamp, b.sequence)));
     for record in records {
         writer.serialize(record.event).map_err(err)?;
@@ -688,4 +845,64 @@ pub fn write_file(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+pub fn snapshots(path: &Path) -> Result<Vec<String>> {
+    let dir = path.with_file_name("automatic");
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(err)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("Portfolio-") && n.ends_with(".sqlite"))
+        .collect();
+    files.sort();
+    files.reverse();
+    Ok(files)
+}
+pub fn snapshot(db: &Connection, path: &Path, import: bool) -> Result<()> {
+    let now = Utc::now();
+    let day = now.date_naive().to_string();
+    if !import && setting(db, "backed")? == day {
+        return Ok(());
+    }
+    let dir = path.with_file_name("automatic");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    backup_file(
+        db,
+        &dir.join(format!(
+            "Portfolio-{}-{}.sqlite",
+            now.format("%Y-%m-%d_%H-%M-%S-%f"),
+            if import { "before-import" } else { "daily" }
+        )),
+    )?;
+    if !import {
+        save_setting(db, "backed", &day)?;
+    }
+    for old in snapshots(path)?.iter().skip(10) {
+        std::fs::remove_file(dir.join(old)).map_err(err)?;
+    }
+    Ok(())
+}
+
+// Only remember the last preview, matching the full input so edits never reuse stale data.
+static CSV_CACHE: std::sync::Mutex<Option<(String, Vec<CsvRow>)>> = std::sync::Mutex::new(None);
+fn parsed(contents: &str) -> Result<Vec<CsvRow>> {
+    let mut cache = CSV_CACHE.lock().map_err(err)?;
+    if let Some((source, rows)) = &*cache {
+        if source == contents {
+            return Ok(rows.clone());
+        }
+    }
+    let rows = ledger::parse_csv(contents)?;
+    *cache = Some((contents.to_owned(), rows.clone()));
+    Ok(rows)
+}
+pub fn clear_preview() {
+    if let Ok(mut cache) = CSV_CACHE.lock() {
+        *cache = None;
+    }
 }

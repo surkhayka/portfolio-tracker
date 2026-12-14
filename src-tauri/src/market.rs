@@ -25,6 +25,7 @@ pub struct Holding {
     symbol: String,
     #[serde(flatten)]
     account: Account,
+    break_even: Option<D>,
     average: Option<D>,
     value: Option<D>,
     allocation: Option<D>,
@@ -59,6 +60,12 @@ pub struct Portfolio {
     #[serde(flatten)]
     valuation: Valuation,
     transactions: Vec<DisplayRecord>,
+    scope: String,
+    owners: Vec<String>,
+    notes: BTreeMap<String, String>,
+    #[serde(rename = "yearTotal")]
+    year_total: D,
+    yearly: BTreeMap<String, D>,
 }
 
 #[derive(Serialize)]
@@ -73,6 +80,8 @@ struct DisplayRecord {
     #[serde(flatten)]
     record: Record,
     gross: Option<D>,
+    gain: Option<D>,
+    batch: Option<i64>,
 }
 
 fn share(num: D, den: D) -> Option<D> {
@@ -93,21 +102,69 @@ fn split_factor(account: &Account, before: &str, through: &str) -> Option<D> {
         })
 }
 
+#[cfg(test)]
 pub fn portfolio(db: &Connection) -> Result<Portfolio> {
-    let records = storage::load(db)?;
-    let accounts = ledger::replay(records.values())?.accounts;
+    view(db, true)
+}
+pub fn view(db: &Connection, details: bool) -> Result<Portfolio> {
+    let records = storage::selected(db)?;
+    let result = ledger::grouped(records.values(), true)?;
+    let accounts = result.accounts;
+    let scope = storage::setting(db, "scope")?;
+    let notes = db
+        .prepare("SELECT symbol,body FROM notes WHERE owner=?")
+        .map_err(err)?
+        .query_map([&scope], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+    let batches = if !details {
+        BTreeMap::new()
+    } else {
+        db.prepare("SELECT changes.id,batch_id FROM changes JOIN batches ON batches.id=changes.batch_id WHERE undone=0 ORDER BY revision").map_err(err)?.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?.collect::<rusqlite::Result<BTreeMap<String,i64>>>().map_err(err)?
+    };
+    let mut yearly = BTreeMap::<String, D>::new();
+    let year = Utc::now().with_timezone(&New_York).date_naive().to_string();
+    for row in records
+        .values()
+        .filter(|r| !r.excluded && r.event.kind == ledger::Kind::Dividend)
+    {
+        let e = &row.event;
+        if e.timestamp
+            .parse::<DateTime<Utc>>()
+            .map_err(err)?
+            .with_timezone(&New_York)
+            .date_naive()
+            .to_string()[..4]
+            == year[..4]
+        {
+            *yearly.entry(e.symbol.clone()).or_default() +=
+                e.gross() - e.fees.as_deref().map(ledger::num).unwrap_or_default();
+        }
+    }
     let valuation = valuation(db, &accounts)?;
-    let mut transactions: Vec<_> = records.into_values().collect();
+    let mut transactions: Vec<_> = if details {
+        records.into_values().collect()
+    } else {
+        vec![]
+    };
     transactions
         .sort_by(|a, b| (&b.event.timestamp, b.sequence).cmp(&(&a.event.timestamp, a.sequence)));
     let transactions = transactions
         .into_iter()
         .map(|record| DisplayRecord {
+            gain: result.sales.get(&record.event.transaction_id).copied(),
+            batch: batches.get(&record.event.transaction_id).copied(),
             gross: (record.event.kind != ledger::Kind::Split).then(|| record.event.gross()),
             record,
         })
         .collect();
     Ok(Portfolio {
+        scope,
+        owners: storage::owners(db)?,
+        notes,
+        year_total: yearly.values().sum(),
+        yearly,
         valuation,
         transactions,
     })
@@ -190,6 +247,11 @@ pub fn valuation(db: &Connection, accounts: &BTreeMap<String, Account>) -> Resul
         holdings.push(Holding {
             symbol: symbol.clone(),
             account: account.clone(),
+            break_even: share(
+                account.basis - account.realized - account.dividends,
+                account.quantity,
+            )
+            .map(|n| n.max(D::ZERO)),
             average,
             value,
             allocation: None,
@@ -266,6 +328,22 @@ fn table(db: &Connection, manual: bool) -> Result<BTreeMap<String, Quote>> {
 pub fn validate_cache(db: &Connection) -> Result<()> {
     table(db, false)?;
     table(db, true)?;
+    let mut query = db
+        .prepare("SELECT day,symbol,price FROM closes")
+        .map_err(err)?;
+    let mut rows = query.query([]).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        ledger::timestamp(&row.get::<_, String>(0).map_err(err)?)?;
+        ledger::symbol(&row.get::<_, String>(1).map_err(err)?)?;
+        let n = row
+            .get::<_, String>(2)
+            .map_err(err)?
+            .parse::<D>()
+            .map_err(err)?;
+        if n <= D::ZERO || n >= D::from(1_000_000_000_000u64) {
+            return Err("Invalid historical price".into());
+        }
+    }
     Ok(())
 }
 
@@ -444,6 +522,7 @@ pub trait MarketProvider {
 
 #[derive(Default)]
 struct PriceHistory {
+    retry: BTreeMap<String, DateTime<Utc>>,
     completed_close: Option<DateTime<Utc>>,
     daily: BTreeMap<String, Vec<Bar>>,
     session_open: Option<DateTime<Utc>>,
@@ -483,6 +562,19 @@ impl Alpaca {
         Ok(())
     }
 
+    pub fn expected(&self, now: DateTime<Utc>) -> Result<Option<String>> {
+        let cutoff = delayed_cutoff(now);
+        let calendar = self.calendar.lock().map_err(err)?;
+        Ok(calendar
+            .as_ref()
+            .and_then(|(_, _, sessions)| {
+                sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.open + Duration::minutes(1) <= cutoff)
+            })
+            .map(|s| iso(s.close.min(cutoff))))
+    }
     async fn read<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
@@ -721,6 +813,7 @@ impl MarketProvider for Alpaca {
             if history.completed_close != Some(completed.close) {
                 history.completed_close = Some(completed.close);
                 history.daily.clear();
+                history.retry.clear();
             }
             if history.session_open != Some(current.open) {
                 history.session_open = Some(current.open);
@@ -728,7 +821,10 @@ impl MarketProvider for Alpaca {
             }
             symbols
                 .iter()
-                .filter(|s| !history.daily.contains_key(*s))
+                .filter(|s| {
+                    !history.daily.contains_key(*s)
+                        || history.retry.get(*s).is_some_and(|t| *t <= now)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -739,9 +835,24 @@ impl MarketProvider for Alpaca {
                 .await?;
             let mut history = self.prices.lock().map_err(err)?;
             for symbol in group {
-                history
-                    .daily
-                    .insert(symbol.clone(), bars.remove(symbol).unwrap_or_default());
+                let daily = bars.remove(symbol).unwrap_or_default();
+                let marks = daily_marks(&daily, &sessions, cutoff);
+                if sessions
+                    .iter()
+                    .rev()
+                    .filter(|s| s.close <= cutoff)
+                    .take(2)
+                    .any(|s| !marks.iter().any(|(at, _)| *at == s.close))
+                {
+                    history
+                        .retry
+                        .insert(symbol.clone(), now + Duration::minutes(5));
+                } else {
+                    history.retry.remove(symbol);
+                }
+                if !daily.is_empty() || !history.daily.contains_key(symbol) {
+                    history.daily.insert(symbol.clone(), daily);
+                }
             }
         }
 
@@ -1018,6 +1129,60 @@ mod tests {
         server.join().unwrap();
     }
     #[test]
+    fn empty_daily_response_retries_after_five_minutes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for n in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let body = match n {
+                    0 => {
+                        r#"[{"date":"2025-01-08","open":"09:30","close":"16:00"},{"date":"2025-01-09","open":"09:30","close":"16:00"}]"#
+                    }
+                    1 => r#"{"bars":{}}"#,
+                    _ => r#"{"bars":{"ABC":[{"t":"2025-01-09T05:00:00Z","c":123}]}}"#,
+                };
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let mut provider = Alpaca::new().unwrap();
+            provider.data_url = format!("{base}/bars");
+            provider.calendar_url = Some(format!("{base}/calendar"));
+            let key = Credentials {
+                key: "mock".into(),
+                secret: "synthetic".into(),
+                live: false,
+            };
+            let symbols = ["ABC".into()];
+            let now = at("2025-01-09T22:00:00Z");
+            for minutes in [0, 2] {
+                assert!(provider
+                    .refresh(&key, &symbols, now + Duration::minutes(minutes))
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(
+                provider
+                    .refresh(&key, &symbols, now + Duration::minutes(5))
+                    .await
+                    .unwrap()["ABC"]
+                    .price,
+                D::from(123)
+            );
+            assert_eq!(
+                provider.expected(now).unwrap().unwrap(),
+                iso(at("2025-01-09T21:00:00Z"))
+            );
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn intraday_refresh_fetches_only_new_minutes_after_first_call() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1084,4 +1249,139 @@ mod tests {
         assert!(requests[2].contains("start=2025-01-09T15%3A40%3A05"));
         assert!(requests[3].contains("start=2025-01-09T15%3A58%3A05"));
     }
+}
+
+impl Alpaca {
+    pub async fn prior_close(&self, key: &Credentials, day: NaiveDate) -> Result<DateTime<Utc>> {
+        let calendar = self.sessions(key, day, false).await?;
+        calendar
+            .last()
+            .map(|s| s.close)
+            .ok_or("Missing session".into())
+    }
+    pub async fn history(
+        &self,
+        key: &Credentials,
+        close: DateTime<Utc>,
+        symbols: &[String],
+    ) -> Result<BTreeMap<String, D>> {
+        let mut result = BTreeMap::new();
+        for group in symbols.chunks(50) {
+            for (symbol, bars) in self
+                .bars(key, group, "1Day", close - Duration::hours(18), close)
+                .await?
+            {
+                if let Some(price) = bars
+                    .iter()
+                    .find(|b| b.at.with_timezone(&New_York).date_naive() == close.date_naive())
+                    .and_then(Bar::price)
+                {
+                    result.insert(symbol, price);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Serialize)]
+pub struct Performance {
+    start: String,
+    end: String,
+    gain: D,
+    realized: D,
+    dividends: D,
+    rate: Option<D>,
+    moves: Vec<(String, D)>,
+}
+pub fn performance(
+    db: &Connection,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    prices: &BTreeMap<String, D>,
+) -> Result<Performance> {
+    let rows = storage::selected(db)?;
+    let included: Vec<_> = rows.values().filter(|r| !r.excluded).collect();
+    let boundary = iso(start);
+    let old = ledger::grouped(
+        included
+            .iter()
+            .copied()
+            .filter(|r| r.event.timestamp <= boundary),
+        true,
+    )?
+    .accounts;
+    let current = ledger::grouped(included.iter().copied(), true)?.accounts;
+    let valuation = valuation(db, &current)?;
+    let mut capital = D::ZERO;
+    let mut gain = D::ZERO;
+    let mut realized = D::ZERO;
+    let mut dividends = D::ZERO;
+    let mut moves = vec![];
+    let duration = D::from((end - start).num_seconds());
+    if duration <= D::ZERO {
+        return Err("Invalid reporting period".into());
+    }
+    for row in included.iter().filter(|r| r.event.timestamp > boundary) {
+        let e = &row.event;
+        let t = e.timestamp.parse::<DateTime<Utc>>().map_err(err)?;
+        if t > end {
+            return Err("Future transactions prevent period calculation.".into());
+        }
+        let fees = e.fees.as_deref().map(ledger::num).unwrap_or_default();
+        let flow = match e.kind {
+            ledger::Kind::OpeningBalance => {
+                return Err(format!(
+                "{} starts with an opening balance inside this period. Choose a shorter period.",
+                e.symbol
+            ))
+            }
+            ledger::Kind::Buy => e.gross() + fees,
+            ledger::Kind::Sell | ledger::Kind::Dividend => fees - e.gross(),
+            ledger::Kind::Split => D::ZERO,
+        };
+        capital += flow * (D::from((end - t).num_seconds()) / duration);
+    }
+    for h in valuation.holdings {
+        if h.quote.as_ref().is_some_and(|q| q.at < boundary) {
+            return Err(format!(
+                "{} has a price older than this period. Refresh prices first.",
+                h.symbol
+            ));
+        }
+        let a = old.get(&h.symbol).cloned().unwrap_or_default();
+        let initial = if a.quantity.is_zero() {
+            D::ZERO
+        } else {
+            a.quantity
+                * *prices
+                    .get(&h.symbol)
+                    .ok_or_else(|| format!("Missing initial close for {}", h.symbol))?
+        };
+        capital += initial;
+        let amount = h
+            .total
+            .ok_or_else(|| format!("Missing current price for {}", h.symbol))?
+            - (initial - a.basis + a.realized + a.dividends);
+        gain += amount;
+        realized += h.account.realized - a.realized;
+        dividends += h.account.dividends - a.dividends;
+        if !a.quantity.is_zero() || !amount.is_zero() || !h.account.quantity.is_zero() {
+            moves.push((h.symbol, amount));
+        }
+    }
+    moves.sort_by_key(|x| std::cmp::Reverse(x.1));
+    Ok(Performance {
+        start: boundary,
+        end: iso(end),
+        gain,
+        realized,
+        dividends,
+        rate: if capital > D::ZERO {
+            share(gain, capital)
+        } else {
+            None
+        },
+        moves,
+    })
 }

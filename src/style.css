@@ -303,3 +303,31 @@ textarea { resize: vertical }
   .metric { padding-inline: 11px }
   .section-head { padding-inline: 13px }
 }
+
+.app-shell.collapsed { grid-template-columns: 68px minmax(0,1fr) }
+.collapsed .sidebar { padding-inline: 10px }
+.collapsed .brand div,.collapsed .sidebar-footer { display:none }
+.collapsed .nav-entry { font-size:0; gap:0; justify-content:center }
+.topbar select { max-width:180px; font-weight:600; color:var(--control-text); border-color:transparent; background-color:transparent }
+.topbar select:hover { border-color:var(--edge) }
+.holdings-table { border-collapse: separate; border-spacing:0 }
+.holdings-table :is(th,td):first-child { position:sticky; left:0; z-index:1; background:var(--paper); box-shadow:1px 0 var(--edge) }
+.holdings-table th:first-child { background:var(--subtle) }
+.holdings-table tbody tr:hover td:first-child { background:var(--row-hover) }
+.compact td { height:32px; padding-block:3px }
+.compact .symbol > :first-child { width:23px; height:23px }
+.columns .column-menu { max-height: min(45vh,430px); overflow-y:auto }
+.column-menu label[draggable] { cursor:grab }
+.column-menu small { display:block; padding:6px 8px }
+.insight { padding:10px 16px; font-size:12px }
+.insight strong { margin-right:10px }
+.insight button { padding:5px 9px; font-weight:580; color:var(--muted); border-radius:6px }
+.insight button:hover { background:var(--control-hover) }
+.insight button[aria-pressed=true] { background:var(--accent-soft);color:var(--accent) }
+.insight-body { padding-block:10px 3px }
+.insight .muted { margin-top:6px }
+.ledger-tools { padding:0 18px 14px; font-size:12px }
+.ledger-tools label { display:flex; align-items:center; gap:6px }
+.ledger-tools select { max-width:240px }
+.section-head { flex-wrap:wrap }
+.detail-section textarea { width:100%; margin-block:8px }

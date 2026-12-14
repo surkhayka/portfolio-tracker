@@ -266,3 +266,43 @@ it('keeps a large transaction history responsive with pages and filters across t
   expect(table.querySelector('tbody')?.rows).toHaveLength(1)
   expect(within(table).getByText('LAST')).toBeTruthy()
 })
+
+it('masks amounts, keeps percentages and restores the privacy preference',async()=>{
+ const user=userEvent.setup()
+ const row={...holding('ABC','123','23','42.5'),unrealized_percent:'0.23'}
+ vi.mocked(api.portfolio).mockResolvedValue({...empty,holdings:[row]})
+ const app=render(<App/>)
+ await user.click(await screen.findByRole('button',{name:'Hide amounts'}))
+ expect(await screen.findByText('+23.00%')).toBeTruthy()
+ expect(screen.queryByText('42.5')).toBeNull()
+ expect(screen.queryByText('$123.00')).toBeNull()
+ app.unmount()
+ render(<App/>)
+ expect(await screen.findByRole('button',{name:'Show amounts'})).toBeTruthy()
+ await user.keyboard('{Control>}{Shift>}h{/Shift}{/Control}')
+ expect(await screen.findByText('42.5')).toBeTruthy()
+})
+it('marks an older quote even when another quote is fresh and filters by daily direction',async()=>{
+ const user=userEvent.setup()
+ const old=holding('ZZZ','125','25')
+ old.quote!.at='2026-11-13T21:00:00Z'
+ const today={...holding('ABC','110','10'),daily:'-2'}
+ vi.mocked(api.portfolio).mockResolvedValue({...empty,holdings:[old,today]})
+ render(<App/>)
+ expect(await screen.findByText(/1 outdated · ZZZ/)).toBeTruthy()
+ const filter=screen.getByRole('combobox',{name:'Filter by total gain'})
+ await user.selectOptions(filter,'stale')
+ expect(screen.queryByText('ABC')).toBeNull()
+ await user.selectOptions(filter,'dayDown')
+ expect(screen.queryByText('ZZZ')).toBeNull()
+ expect(screen.getByText('ABC')).toBeTruthy()
+})
+it('paginates CSV previews and passes the chosen portfolio to the backend',async()=>{
+ const user=userEvent.setup()
+ const rows=Array.from({length:60},(_,i)=>({row:i+2,status:'new',assignable:true,owner:'Personal',event:null,error:null,message:null}))
+ vi.mocked(api.preview).mockResolvedValue({...result,rows})
+ render(<Review initial={{action:'import',filename:'example.csv',contents:'demo',choices:{},replace_opening:[]}} owners={['Personal','Other']} title="Review" onClose={()=>{}} saved={async()=>{}}/>)
+ await user.click(await screen.findByRole('button',{name:'Next'}))
+ await user.selectOptions(screen.getByLabelText('Portfolio for row 52'),'Other')
+ await waitFor(()=>expect(api.preview).toHaveBeenCalledWith(expect.objectContaining({assignments:{52:'Other'}})))
+})

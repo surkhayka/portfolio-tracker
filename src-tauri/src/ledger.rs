@@ -188,6 +188,20 @@ impl Event {
             && self.notes == other.notes
     }
 
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            self.timestamp,
+            self.kind,
+            self.symbol,
+            optional_number(&self.quantity).map(|n| n.normalize()),
+            optional_number(&self.unit_price).map(|n| n.normalize()),
+            self.gross().normalize(),
+            val(&self.fees).normalize(),
+            self.close_position,
+            optional_number(&self.split_ratio).map(|n| n.normalize())
+        )
+    }
     pub fn economic_match(&self, other: &Self) -> bool {
         self.timestamp == other.timestamp
             && self.kind == other.kind
@@ -230,6 +244,8 @@ fn half_unit(s: &str) -> D {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Record {
+    #[serde(default = "personal")]
+    pub owner: String,
     pub event: Event,
     pub sequence: i64,
     pub excluded: bool,
@@ -244,8 +260,10 @@ pub struct Account {
     pub realized: D,
     pub dividends: D,
     pub incomplete: bool,
-    #[serde(skip)]
     pub invested: D,
+    pub proceeds: D,
+    pub first_buy: Option<String>,
+    pub held_since: Option<String>,
     #[serde(skip)]
     precision: D,
     #[serde(skip)]
@@ -262,6 +280,7 @@ pub struct Adjustment {
 
 #[derive(Default)]
 pub struct Replay {
+    pub sales: BTreeMap<String, D>,
     pub accounts: BTreeMap<String, Account>,
     pub warnings: Vec<String>,
     pub adjustments: Vec<Adjustment>,
@@ -269,6 +288,53 @@ pub struct Replay {
 
 pub fn round_scale(number: D) -> D {
     number.round_dp(16)
+}
+
+pub fn personal() -> String {
+    "Personal".into()
+}
+
+pub fn grouped<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    combined: bool,
+) -> Result<Replay, String> {
+    let mut groups = BTreeMap::<&str, Vec<&Record>>::new();
+    for row in records {
+        groups.entry(&row.owner).or_default().push(row);
+    }
+    let mut out = Replay::default();
+    for (owner, rows) in groups {
+        let result = replay(rows).map_err(|e| format!("{owner} · {e}"))?;
+        out.sales.extend(result.sales);
+        out.warnings.extend(result.warnings);
+        out.adjustments.extend(result.adjustments);
+        for (symbol, a) in result.accounts {
+            if !combined {
+                out.accounts.insert(format!("{symbol} · {owner}"), a);
+                continue;
+            }
+            let p = out.accounts.entry(symbol).or_default();
+            p.quantity += a.quantity;
+            p.basis += a.basis;
+            p.realized += a.realized;
+            p.dividends += a.dividends;
+            p.invested += a.invested;
+            p.proceeds += a.proceeds;
+            p.incomplete |= a.incomplete;
+            if a.first_buy.is_some() && (p.first_buy.is_none() || a.first_buy < p.first_buy) {
+                p.first_buy = a.first_buy
+            }
+            if a.held_since.is_some() && (p.held_since.is_none() || a.held_since < p.held_since) {
+                p.held_since = a.held_since;
+            }
+            if a.quantity > D::ZERO {
+                p.splits.extend(a.splits);
+                p.splits.sort();
+                p.splits.dedup();
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Result<Replay, String> {
@@ -298,6 +364,7 @@ pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Result<Repla
                 if account_exists {
                     return Err(error("Earlier activity overlaps this opening balance."));
                 }
+                p.held_since = Some(e.timestamp.clone());
                 p.quantity = quantity;
                 p.basis = e.gross();
                 p.invested = p.basis;
@@ -305,6 +372,8 @@ pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Result<Repla
                 p.incomplete = true;
             }
             Kind::Buy => {
+                p.held_since.get_or_insert_with(|| e.timestamp.clone());
+                p.first_buy.get_or_insert_with(|| e.timestamp.clone());
                 p.quantity += quantity;
                 let cost = e.gross() + fees;
                 p.basis += cost;
@@ -344,9 +413,15 @@ pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Result<Repla
                 } else {
                     round_scale(p.basis * (effective / p.quantity)).min(p.basis)
                 };
-                p.realized += e.gross() - fees - removed;
+                let gain = e.gross() - fees - removed;
+                p.realized += gain;
+                p.proceeds += e.gross() - fees;
+                output.sales.insert(e.transaction_id.clone(), gain);
                 p.basis -= removed;
                 p.quantity -= effective;
+                if p.quantity.is_zero() {
+                    p.held_since = None;
+                }
                 p.precision = if p.quantity.is_zero() {
                     D::ZERO
                 } else {

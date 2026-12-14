@@ -58,8 +58,8 @@ impl AppState {
             .as_ref()
             .is_none_or(|(version, _)| *version != revision)
         {
-            let records = storage::load(db)?;
-            *cached = Some((revision, ledger::replay(records.values())?.accounts));
+            let records = storage::selected(db)?;
+            *cached = Some((revision, ledger::grouped(records.values(), true)?.accounts));
         }
         f(&cached.as_ref().expect("accounts populated").1)
     }
@@ -73,11 +73,11 @@ struct Settings {
 }
 
 #[tauri::command]
-async fn portfolio(app: AppHandle) -> Result<Portfolio> {
+async fn portfolio(app: AppHandle, details: Option<bool>) -> Result<Portfolio> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let db = state.db()?;
-        market::portfolio(&db)
+        market::view(&db, details.unwrap_or(true))
     })
     .await
     .map_err(err)?
@@ -111,11 +111,15 @@ async fn commit(
     action: Action,
     revision: i64,
     confirm: BTreeSet<String>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut db = state.db()?;
-        storage::commit(&mut db, &action, revision, &confirm)
+        if matches!(action, Action::Import { .. }) {
+            storage::snapshot(&db, &state.path, true)?;
+        }
+        storage::commit(&mut db, &action, revision, &confirm)?;
+        Ok(storage::snapshot(&db, &state.path, false).err())
     })
     .await
     .map_err(err)?
@@ -173,6 +177,7 @@ async fn disconnect(state: State<'_, AppState>) -> Result<()> {
 
 #[derive(Serialize)]
 struct PriceRefresh {
+    expected: Option<String>,
     received: usize,
     valuation: Option<Valuation>,
 }
@@ -193,6 +198,9 @@ async fn refresh_prices(state: State<'_, AppState>, manual: bool) -> Result<Pric
             .map(|(symbol, _)| symbol.clone())
             .collect())
     })?;
+    if manual {
+        state.alpaca.clear_price_cache()?;
+    }
     let prices = state.alpaca.refresh(&creds, &symbols, Utc::now()).await?;
     let received = prices.len();
     let mut db = state.db()?;
@@ -203,6 +211,7 @@ async fn refresh_prices(state: State<'_, AppState>, manual: bool) -> Result<Pric
         None
     };
     Ok(PriceRefresh {
+        expected: state.alpaca.expected(Utc::now())?,
         received,
         valuation,
     })
@@ -334,6 +343,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            options,
+            change_scope,
+            note,
+            preferences,
+            update_check,
+            releases,
+            recover,
+            performance,
+            clear_preview,
             portfolio,
             list_batches,
             preview,
@@ -350,4 +368,175 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("could not start Portfolio");
+}
+
+#[tauri::command]
+fn options(state: State<'_, AppState>) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let prefs =
+        serde_json::from_str(&storage::setting(&*state.db()?, "preferences")?).map_err(err)?;
+    Ok((prefs, storage::snapshots(&state.path)?))
+}
+#[tauri::command]
+fn preferences(state: State<'_, AppState>, values: BTreeMap<String, String>) -> Result<()> {
+    storage::save_setting(
+        &*state.db()?,
+        "preferences",
+        &serde_json::to_string(&values).map_err(err)?,
+    )
+}
+#[tauri::command]
+fn change_scope(state: State<'_, AppState>, name: String, create: bool) -> Result<()> {
+    storage::scope(&mut *state.db()?, name, create)
+}
+#[tauri::command]
+fn note(state: State<'_, AppState>, symbol: String, body: String, scope: String) -> Result<()> {
+    let db = state.db()?;
+    if storage::setting(&db, "scope")? != scope {
+        return Err("Portfolio changed".into());
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO notes VALUES (?1,?2,?3)",
+        rusqlite::params![scope, ledger::symbol(&symbol)?, body],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+#[tauri::command]
+async fn recover(state: State<'_, AppState>, file: String) -> Result<()> {
+    if !storage::snapshots(&state.path)?.contains(&file) {
+        return Err("Backup unavailable".into());
+    }
+    storage::restore(
+        &mut *state.db()?,
+        &state.path.with_file_name("automatic").join(file),
+        &state.path.with_file_name(format!(
+            "pre-restore-{}.sqlite",
+            Utc::now().timestamp_millis()
+        )),
+    )
+}
+#[tauri::command]
+fn releases() -> Result<()> {
+    open::that_detached("https://github.com/surkhayka/portfolio-tracker/releases/latest")
+        .map_err(err)
+}
+#[tauri::command]
+async fn update_check() -> Result<Option<String>> {
+    let response = reqwest::Client::new()
+        .get("https://api.github.com/repos/surkhayka/portfolio-tracker/releases/latest")
+        .header("User-Agent", "Portfolio-desktop")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(err)?
+        .error_for_status()
+        .map_err(err)?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(err)?;
+    let tag = response["tag_name"].as_str().ok_or("Release unavailable")?;
+    fn version(s: &str) -> Result<[u32; 3]> {
+        s.trim_start_matches('v')
+            .split('.')
+            .map(|v| v.parse::<u32>().map_err(err))
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| "Invalid version".into())
+    }
+    Ok((version(tag)? > version(env!("CARGO_PKG_VERSION"))?).then(|| tag.to_owned()))
+}
+
+#[tauri::command]
+async fn performance(state: State<'_, AppState>, period: String) -> Result<market::Performance> {
+    use chrono::{DateTime, Datelike, Duration, Months, NaiveDate};
+    use rusqlite::OptionalExtension;
+    let _guard = state.network.lock().await;
+    let now = Utc::now();
+    let today = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let day = match period.as_str() {
+        "1W" => today - Duration::days(7),
+        "1M" => today - Months::new(1),
+        "3M" => today - Months::new(3),
+        "YTD" => NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap() - Duration::days(1),
+        "1Y" => today - Months::new(12),
+        _ => return Err("Unsupported period".into()),
+    };
+    let key = format!("session-{day}");
+    let (revision, cached) = {
+        let db = state.db()?;
+        (storage::revision(&db)?, storage::setting(&db, &key).ok())
+    };
+    let credentials = || {
+        state
+            .credentials()?
+            .ok_or_else(|| "Connect Alpaca to load uncached historical prices.".to_owned())
+    };
+    let close = match cached {
+        Some(value) => value.parse::<DateTime<Utc>>().map_err(err)?,
+        None => state.alpaca.prior_close(&credentials()?, day).await?,
+    };
+    let date = close.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut prices = BTreeMap::new();
+    let mut missing = vec![];
+    {
+        let db = state.db()?;
+        if storage::revision(&db)? != revision {
+            return Err("Portfolio changed. Retry.".into());
+        }
+        db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", [&key, &date])
+            .map_err(err)?;
+        let rows = storage::selected(&db)?;
+        for (symbol, a) in
+            ledger::grouped(rows.values().filter(|r| r.event.timestamp <= date), true)?.accounts
+        {
+            if a.quantity.is_zero() {
+                continue;
+            }
+            let cached: Option<String> = db
+                .query_row(
+                    "SELECT price FROM closes WHERE day=? AND symbol=?",
+                    [&date, &symbol],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            if let Some(value) = cached {
+                prices.insert(symbol, value.parse().map_err(err)?);
+            } else {
+                missing.push(symbol);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let fetched = state
+            .alpaca
+            .history(&credentials()?, close, &missing)
+            .await?;
+        let mut db = state.db()?;
+        let tx = db.transaction().map_err(err)?;
+        if storage::revision(&tx)? != revision {
+            return Err("Portfolio changed. Retry.".into());
+        }
+        for (symbol, price) in fetched {
+            tx.execute(
+                "INSERT OR REPLACE INTO closes VALUES (?,?,?)",
+                [&date, &symbol, &price.to_string()],
+            )
+            .map_err(err)?;
+            prices.insert(symbol, price);
+        }
+        tx.commit().map_err(err)?;
+    }
+    let db = state.db()?;
+    if storage::revision(&db)? != revision {
+        return Err("Portfolio changed. Retry.".into());
+    }
+    market::performance(&db, close, now, &prices)
+}
+
+#[tauri::command]
+fn clear_preview() {
+    storage::clear_preview()
 }

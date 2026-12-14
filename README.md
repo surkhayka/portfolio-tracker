@@ -9,11 +9,11 @@ A free desktop portfolio tracker for US stocks and ETFs. Import your trades, see
 
 [Release notes](https://github.com/surkhayka/portfolio-tracker/releases/latest) · [All releases](https://github.com/surkhayka/portfolio-tracker/releases)
 
-The Windows installer passed [desktop tests on Windows Server 2022 x64](https://github.com/surkhayka/portfolio-tracker/actions/runs/44891125445). A manual Windows 11 PC check remains pending.
+The published v0.1.6 Windows installer passed [desktop tests on Windows Server 2022 x64](https://github.com/surkhayka/portfolio-tracker/actions/runs/44891125445). A manual Windows 11 PC check remains pending.
 
 ## Screenshots
 
-All screenshots use fictional trades and prices.
+These screenshots show the v0.3.0 source build with fictional trades and prices. The download links above point to the latest published release.
 
 ![Portfolio Holdings with summary cards, position filters, and a sortable holdings table](docs/screenshots/holdings.png)
 
@@ -60,7 +60,21 @@ This build is unsigned, so Windows may display a SmartScreen warning. Windows 11
 
 Portfolio tracks long positions in USD using weighted-average cost. Buy fees add to basis. Realized gain is sale proceeds less fees and the basis released by the sale. Total gain combines realized gain, unrealized gain, and recorded dividends. Return on invested divides total gain by cumulative recorded purchase costs, including buy fees and opening balances. Reinvested proceeds count toward each new purchase. Opening balances only capture gain history from the information you provide. Daily gain % measures the price movement of currently held shares since the previous regular-session close. The portfolio percentage is weighted by the prior-close value of each holding and requires comparable prices for every open position. Broker figures can differ because of rounding, recorded fees, or a different cost method.
 
+## Changes in the v0.3.0 source build
+
+- **Portfolios.** Existing trades belong to Personal. Use the folder button in the top bar to create a portfolio, then switch between it and Combined. Each portfolio calculates weighted cost independently. Quotes and manual prices are shared by symbol. Notes belong to the selected view.
+- **Ownership.** Assign new CSV rows during review. Existing IDs retain their owner across reimports. In Transactions, select related trades and move them together. Each ID belongs to one portfolio. Split shared executions into separate rows with distinct stable IDs before import. Record the same split at the same timestamp for each affected portfolio. Import history and batch undo apply across portfolios.
+- **Table controls.** Collapse the sidebar, drag names in Columns to reorder them, or turn on compact rows. Use the eye button or Cmd/Ctrl + Shift + H to hide amounts and shares. Symbols, percentages and portfolio names stay visible. Privacy mode is a display preference and does not encrypt data.
+- **Performance.** All shows recorded lifetime totals. 1D shows the change on currently held shares. Longer periods compare latest available values with raw closing prices on or before the starting date in New York. YTD starts at the previous year-end close. Historical closes are requested from Alpaca on demand and cached locally. Prices more than five minutes behind the delayed session target or a newer automatic quote are flagged.
+- **Period return.** The Modified Dietz calculation divides the change in value less net contributions by starting value plus time-weighted net contributions. Purchases including fees count as inflows. Net sale proceeds and dividend payments count as outflows. Returns are estimates using available quotes, including overrides. A nonpositive denominator suppresses the percentage. Missing prices and opening balances introduced during the period can prevent calculation. The break-even price includes recorded realized gains and net dividends and has a floor of zero.
+- **Updates.** Optional GitHub checks run at launch at most once daily. Downloads and installation remain manual. Update checks and external logos are device-specific opt-ins.
+
 ## Local data and backups
+
+Opening v0.3.0 creates a pre-migration copy of existing v0.1.6 databases. Older versions cannot open the upgraded database. To downgrade, use the original pre-migration copy. Keep a separate backup before testing.
+
+Settings lists the ten latest automatic backups, created before CSV imports and after the first ledger change each UTC day. These local files share the same disk as the ledger. Full backups include all portfolios, notes and display preferences. CSV exports cover included rows in the selected view and omit ownership. Export each portfolio separately for portability.
+
 
 The SQLite ledger and cached prices live under `~/Library/Application Support/app.portfolio.local` on macOS and `%APPDATA%\app.portfolio.local` on Windows. **Settings → Create backup** saves a complete SQLite copy. CSV export contains active transactions for portability. Alpaca credentials use Keychain on macOS and Credential Manager on Windows, and are excluded from exports and backups. Portfolio sends the symbols needed for quote requests to Alpaca when refreshing prices.
 

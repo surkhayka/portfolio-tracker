@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "portfolio"
-version = "0.1.6"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",

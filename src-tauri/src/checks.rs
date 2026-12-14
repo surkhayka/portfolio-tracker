@@ -54,6 +54,7 @@ fn backup_can_replace_an_existing_file() {
 
 fn import(csv: impl Into<String>) -> Action {
     Action::Import {
+        assignments: Default::default(),
         filename: "synthetic.csv".into(),
         contents: csv.into(),
         choices: BTreeMap::new(),
@@ -484,4 +485,132 @@ fn refresh_only_writes_new_or_corrected_quotes() {
     assert!(persist(&mut db, &quote));
     quote.at = "2025-01-08T15:00:00.000000000Z".into();
     assert!(!persist(&mut db, &quote));
+}
+
+#[test]
+fn separate_costs_reassignment_reimport_and_undo() {
+    let dir = Temp::new();
+    let mut db = dir.open();
+    storage::scope(&mut db, "Second".into(), true).unwrap();
+    storage::scope(&mut db, "Personal".into(), false).unwrap();
+    let mut action=import(csv("a,2025-01-02T16:00:00Z,BUY,ABC,USD,10,100,,,,,,\nb,2025-01-03T16:00:00Z,BUY,ABC,USD,10,200,,,,,,\nc,2025-01-06T16:00:00Z,SELL,ABC,USD,5,130,,,,,,"));
+    if let Action::Import { assignments, .. } = &mut action {
+        assignments.insert(3, "Second".into());
+    }
+    save(&mut db, &action);
+    assert_eq!(portfolio(&db)["summary"]["realized"], "150.00");
+    storage::scope(&mut db, "".into(), false).unwrap();
+    let combined = portfolio(&db);
+    assert_eq!(combined["summary"]["realized"], "150.00");
+    assert_eq!(combined["summary"]["basis"], "2500.00");
+    assert_eq!(combined["transactions"][0]["gain"], "150.00");
+    let assign = Action::Assign {
+        ids: vec!["a".into()],
+        owner: "Second".into(),
+    };
+    assert!(!storage::preview(&db, &assign).unwrap().conflicts.is_empty());
+    save(
+        &mut db,
+        &Action::Assign {
+            ids: vec!["c".into()],
+            owner: "Second".into(),
+        },
+    );
+    assert_eq!(portfolio(&db)["summary"]["realized"], "-350.00");
+    assert_eq!(storage::preview(&db, &action).unwrap().changed, 0);
+    assert!(!storage::preview(&db, &Action::Undo { batch: 1 })
+        .unwrap()
+        .conflicts
+        .is_empty());
+}
+
+#[test]
+fn period_gain_uses_initial_prices_and_time_weighted_flows() {
+    let dir = Temp::new();
+    let mut db = dir.open();
+    save(&mut db,&import(csv("a,2025-01-02T16:00:00Z,BUY,ABC,USD,10,80,,,,,,\nb,2025-01-06T21:00:00Z,BUY,ABC,USD,10,100,,,,,,\nc,2025-01-07T21:00:00Z,DIVIDEND,ABC,USD,,,5,1,,,,")));
+    market::set_override(&db, "ABC", Some("110"), Some("2025-01-07T21:00:00Z")).unwrap();
+    let start = "2025-01-05T21:00:00Z".parse().unwrap();
+    let end = "2025-01-07T21:00:00Z".parse().unwrap();
+    assert!(market::performance(&db, start, end, &BTreeMap::new()).is_err());
+    let p = market::performance(
+        &db,
+        start,
+        end,
+        &BTreeMap::from([("ABC".into(), 100.into())]),
+    )
+    .unwrap();
+    let result = serde_json::to_value(p).unwrap();
+    assert_eq!(result["gain"], "204");
+    assert_eq!(result["rate"], "0.136");
+    assert_eq!(result["dividends"], "4");
+}
+
+#[test]
+fn migration_old_records_snapshots_and_restore() {
+    let dir = Temp::new();
+    let path = dir.0.join("portfolio.sqlite");
+    let mut db = dir.open();
+    save(&mut db, &import(EXAMPLE));
+    let expected = portfolio(&db)["summary"].clone();
+    db.execute_batch("UPDATE ledger SET record=json_remove(record,'$.owner'); DROP TABLE notes; DROP TABLE closes; DROP INDEX changes_by_id; DELETE FROM meta WHERE key NOT IN ('revision','timezone'); PRAGMA user_version=1;").unwrap();
+    let old = dir.0.join("legacy.sqlite");
+    storage::backup_file(&db, &old).unwrap();
+    drop(db);
+    let mut db = dir.open();
+    assert_eq!(portfolio(&db)["summary"], expected);
+    storage::snapshot(&db, &path, false).unwrap();
+    storage::snapshot(&db, &path, false).unwrap();
+    assert_eq!(storage::snapshots(&path).unwrap().len(), 1);
+    storage::save_setting(&db, "preferences", r#"{"appearance":"dark"}"#).unwrap();
+    for _ in 0..11 {
+        storage::snapshot(&db, &path, true).unwrap();
+    }
+    let names = storage::snapshots(&path).unwrap();
+    assert_eq!(names.len(), 10);
+    let safety = dir.0.join("safe.sqlite");
+    storage::restore(&mut db, &old, &safety).unwrap();
+    assert_eq!(portfolio(&db)["summary"], expected);
+    storage::restore(&mut db, &dir.0.join("automatic").join(&names[0]), &safety).unwrap();
+    assert_eq!(
+        storage::setting(&db, "preferences").unwrap(),
+        r#"{"appearance":"dark"}"#
+    );
+}
+
+#[test]
+fn twenty_thousand_rows_preview_and_commit() {
+    let dir = Temp::new();
+    let mut db = dir.open();
+    let mut rows = String::new();
+    for n in 1..=20_000 {
+        rows.push_str(&format!(
+            "test{n},2025-01-02T16:00:00Z,BUY,TEST,USD,1,{n},,,,,,\n"
+        ))
+    }
+    let action = import(csv(&rows));
+    let timer = std::time::Instant::now();
+    let p = storage::preview(&db, &action).unwrap();
+    assert_eq!(p.changed, 20_000);
+    println!("20k preview {:?}", timer.elapsed());
+    storage::commit(&mut db, &action, p.revision, &BTreeSet::new()).unwrap();
+    println!("20k preview and commit {:?}", timer.elapsed());
+    assert_eq!(storage::preview(&db, &action).unwrap().changed, 0);
+}
+
+#[test]
+fn portfolio_assignment_ipc_payload() {
+    let wire = serde_json::json!({"action":"import","filename":"example.csv","contents":EXAMPLE,"choices":{"2":"skip"},"replace_opening":[],"assignments":{"3":"Personal"}});
+    let action: Action = serde_json::from_value(wire).unwrap();
+    if let Action::Import {
+        choices,
+        assignments,
+        ..
+    } = action
+    {
+        assert_eq!(assignments[&3], "Personal");
+        assert!(matches!(choices[&2], Choice::Skip))
+    } else {
+        panic!("wrong action")
+    }
 }
